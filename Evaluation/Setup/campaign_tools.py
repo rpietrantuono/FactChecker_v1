@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 import sqlite3
+import sys
 
 import dotenv
 
@@ -94,7 +95,10 @@ def main(argv=None):
     if a.command == "dataset-path":
         print(dataset_path(a.dataset.upper(), a.condition))
     elif a.command == "expected":
-        print(expected_claims(a.dataset.upper()))
+        try:
+            print(expected_claims(a.dataset.upper()))
+        except FileNotFoundError as e:
+            sys.exit(f"Dataset file not found: {e.filename} (see RUNBOOK.md, step 2)")
     else:
         print(status(a.db, a.system, a.environment, a.dataset, a.condition, a.metadata, a.expected, a.reset_partial))
 
