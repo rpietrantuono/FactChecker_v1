@@ -1,5 +1,4 @@
 import os
-import sqlite3
 import time
 import uuid
 import dotenv
@@ -8,9 +7,9 @@ from langchain_core.messages import HumanMessage
 from log import Logger
 
 from Evaluation.Utils.dataset_manager import DatasetManager
-from Evaluation.Utils.evidence import collect_averitec_sentences
+from Evaluation.Utils.evidence import EvidencePools
+from Evaluation.Utils.run_helpers import pause, save_no_evidence_result
 from Utils.prompt_manager import get_dataset_response_format_instructions
-from Evaluation.Utils.averitec_retriever import AVeriTeCKnowledgeRetriever
 from Database.data_entities import Claim, Answer, Experiment
 
 # Load environment variables
@@ -26,37 +25,6 @@ load_models([model_alias])
 # Configuration
 USE_METADATA = os.getenv("AVERITEC_USE_METADATA") == "True"
 logger = Logger("PromptStuffing-Controlled").get_logger()
-
-
-def extract_perfect_evidence(evidence_data, wiki_cursor):
-    """
-    Parses the FEVER evidence JSON, queries the SQLite DB, and extracts the exact text.
-    """
-    extracted_text = ""
-
-    for evidence_set in evidence_data:
-        for ev in evidence_set:
-            page_id = ev[2]
-            sentence_num = str(ev[3])
-
-            if page_id is None:
-                continue
-
-            wiki_cursor.execute(
-                "SELECT lines FROM wiki_articles WHERE page_id = ?", (page_id,)
-            )
-            result = wiki_cursor.fetchone()
-
-            if result:
-                raw_lines = result[0]
-                sentences = raw_lines.split("\n")
-                for sentence in sentences:
-                    parts = sentence.split("\t")
-                    if parts[0] == sentence_num and len(parts) > 1:
-                        extracted_text += parts[1] + " "
-                        break
-
-    return extracted_text.strip()
 
 
 def get_prompt_stuffing_verdict(
@@ -102,10 +70,6 @@ def get_prompt_stuffing_verdict(
 
 
 def run_prompt_stuffing_baseline_controlled():
-    wiki_conn = None
-    wiki_cursor = None
-    averitec_retriever = None
-
     successful_runs = 0
     failed_runs = 0
 
@@ -126,16 +90,11 @@ def run_prompt_stuffing_baseline_controlled():
         logger.info(f"Experiment Type: {metadata['experiment_type']}")
         logger.info(f"Using Metadata Super Query: {use_meta}")
 
-        if active_dataset == "FEVER":
-            wiki_db_path = os.getenv(
-                "FEVER_WIKIPEDIA_DB_PATH",
-                "Datasets/FEVER/fever_wiki.db",
-            )
-            wiki_conn = sqlite3.connect(wiki_db_path)
-            wiki_cursor = wiki_conn.cursor()
-
-        elif active_dataset == "AVERITEC":
-            averitec_retriever = AVeriTeCKnowledgeRetriever()
+        # The same evidence pool for every controlled system (see Evaluation/Utils/evidence.py)
+        evidence_pools = EvidencePools(
+            active_dataset, metadata["experiment_type"], use_meta
+        )
+        logger.info(f"Evidence pools: {evidence_pools.path} ({len(evidence_pools)} claims)")
 
         claims_data = dataset_manager.load_data()
 
@@ -177,41 +136,36 @@ def run_prompt_stuffing_baseline_controlled():
                 current_stage = "retrieval"
 
                 t0 = time.time()
-                combined_evidence = ""
+                # --- Shared evidence pool: the whole pool goes into the prompt ---
+                pool_sentences = evidence_pools.sentences(data.get("internal_id"))
+                latency_retrieval = time.time() - t0
 
-                if active_dataset == "FEVER":
-                    evidence_data = data.get("evidence", [])
-                    combined_evidence = extract_perfect_evidence(
-                        evidence_data, wiki_cursor
+                if not pool_sentences:
+                    save_no_evidence_result(
+                        system_type="PromptStuffing",
+                        metadata=metadata,
+                        data=data,
+                        claim_id=claim_id,
+                        claim_text=claim_text,
+                        ground_truth=ground_truth,
+                        use_meta=use_meta,
                     )
+                    successful_runs += 1
+                    continue
 
-                elif active_dataset == "AVERITEC" and averitec_retriever is not None:
-                    claim_id_internal = data.get("internal_id")
-                    all_sentences = collect_averitec_sentences(averitec_retriever, data)
-
-                    if all_sentences:
-                        # In prompt stuffing, we just dump EVERYTHING into the prompt
-                        combined_evidence = "\n".join(all_sentences)
-
-                if not combined_evidence.strip():
+                # The pool is ordered by relevance, so a cut drops the least relevant text.
+                combined_evidence = "\n".join(pool_sentences)
+                max_chars = int(os.getenv("PROMPT_STUFFING_MAX_CHARS", "20000"))
+                if len(combined_evidence) > max_chars:
+                    logger.warning(
+                        f"Evidence is {len(combined_evidence)} chars: truncated to {max_chars}."
+                    )
                     best_evidence = (
-                        "No relevant evidence could be found in the dataset."
+                        combined_evidence[:max_chars]
+                        + "\n...[EVIDENCE TRUNCATED DUE TO CONTEXT LIMITS]..."
                     )
                 else:
-                    # --- API SAFETY VALVE FOR PROMPT STUFFING ---
-                    MAX_CHARS = 20000
-                    if len(combined_evidence) > MAX_CHARS:
-                        logger.warning(
-                            f"Evidence massive ({len(combined_evidence)} chars). Truncating to {MAX_CHARS} to survive API limits."
-                        )
-                        best_evidence = (
-                            combined_evidence[:MAX_CHARS]
-                            + "\n...[EVIDENCE TRUNCATED DUE TO CONTEXT LIMITS]..."
-                        )
-                    else:
-                        best_evidence = combined_evidence
-
-                latency_retrieval = time.time() - t0
+                    best_evidence = combined_evidence
 
                 # --- 2. Generation (The LLM Call) ---
                 current_stage = "generation"
@@ -307,7 +261,7 @@ def run_prompt_stuffing_baseline_controlled():
                 else:
                     successful_runs += 1
 
-                time.sleep(2)
+                pause()
 
             except Exception as e:
                 logger.exception(f"Error processing claim {line_number + 1}: {e}")
@@ -362,10 +316,6 @@ def run_prompt_stuffing_baseline_controlled():
 
     except Exception as e:
         logger.exception(f"Fatal error during experiment: {e}")
-    finally:
-        if wiki_conn:
-            wiki_conn.close()
-
     logger.info("=" * 20)
     logger.info("PROMPT STUFFING (CONTROLLED) COMPLETE!")
     logger.info(f"Successfully processed: {successful_runs}")

@@ -1,197 +1,222 @@
+"""Generates the perturbed versions of the evaluation datasets.
+
+A perturbed row is the original row plus instructions on WHICH evidence the
+systems will receive. The evidence itself is materialised afterwards by
+`Evaluation.Setup.build_evidence_pools`, identically for every system.
+
+  condition    fields added                  gold label
+  -----------  ----------------------------  ---------------------------------
+  missing      evidence_ids = []             Not Enough Info / Evidence
+  irrelevant   evidence_ids = [other claim]  Not Enough Info / Evidence
+  noisy        noisy_ids = [3 other claims]  unchanged
+  conflicting  conflict_ids = [1 claim with  unchanged (see limitation below)
+               the opposite label]
+
+`internal_id` is never changed: it identifies the claim in every condition.
+Rows whose label is changed keep the original one in `original_label`.
+
+KNOWN LIMITATION of "conflicting": the added evidence belongs to a DIFFERENT
+claim, so it is unrelated to the claim under test rather than contradictory.
+It behaves like a milder "noisy". Use "irrelevant" and "noisy" for analysis
+until a real conflict construction is available.
+
+Usage (standard dataset paths must be the ones configured in key.env):
+    python -m Evaluation.Setup.generate_robustness_datasets
+"""
+
 import copy
-import os
 import json
+import os
 import random
+
 import dotenv
-from log import Logger
 
 from Evaluation.Utils.dataset_manager import DatasetManager
+from log import Logger
 
-# Load environment variables
 dotenv.load_dotenv("key.env", override=False)
 
 logger = Logger("generate_robustness_datasets").get_logger()
 
-FEVER_ROBUSTNESS_DIR = os.getenv("FEVER_ROBUSTNESS_DIR", "Datasets/FEVER/Robustness")
-AVERITEC_ROBUSTNESS_DIR = os.getenv(
-    "AVERITEC_ROBUSTNESS_DIR", "Datasets/AVERITEC/Robustness"
-)
+CONDITIONS = ("missing", "irrelevant", "noisy", "conflicting")
+NOISE_CLAIMS = 3
+
+
+def robustness_dir(active_dataset):
+    if active_dataset == "FEVER":
+        return os.getenv("FEVER_ROBUSTNESS_DIR", "Datasets/FEVER/Robustness")
+    return os.getenv("AVERITEC_ROBUSTNESS_DIR", "Datasets/AVERITEC/Robustness")
+
+
+def robustness_path(active_dataset, condition):
+    if active_dataset == "FEVER":
+        return os.path.join(robustness_dir("FEVER"), f"fever_dev_{condition}.jsonl")
+    return os.path.join(robustness_dir("AVERITEC"), f"averitec_dev_{condition}.json")
 
 
 def save_dataset(dataset, filename_base, active_dataset):
-    """Saves as JSONL for FEVER, or JSON Array for AVeriTeC, in dynamically loaded subfolders."""
+    """Saves as JSONL for FEVER, or JSON Array for AVeriTeC."""
+    filepath = robustness_path(active_dataset, filename_base)
+    os.makedirs(os.path.dirname(filepath), exist_ok=True)
 
-    if active_dataset == "FEVER":
-        target_dir = FEVER_ROBUSTNESS_DIR
-        os.makedirs(target_dir, exist_ok=True)
-        filepath = os.path.join(target_dir, f"fever_dev_{filename_base}.jsonl")
-
-        with open(filepath, "w", encoding="utf-8") as f:
+    with open(filepath, "w", encoding="utf-8") as f:
+        if active_dataset == "FEVER":
             for row in dataset:
                 f.write(json.dumps(row) + "\n")
-    else:
-        target_dir = AVERITEC_ROBUSTNESS_DIR
-        os.makedirs(target_dir, exist_ok=True)
-        filepath = os.path.join(target_dir, f"averitec_dev_{filename_base}.json")
-
-        with open(filepath, "w", encoding="utf-8") as f:
+        else:
             json.dump(dataset, f, indent=4)
 
     logger.info(f"Generated {filename_base} dataset: {filepath}")
 
 
-def generate_missing_dataset(base_claims, active_dataset):
-    """
-    TRAP 1: MISSING EVIDENCE
-    FEVER: Empties the evidence array.
-    AVeriTeC: Sets 'evidence_ids' to [] so no knowledge store is loaded.
-    """
-    dataset = []
-    nei_label = (
-        "NOT ENOUGH INFO" if active_dataset == "FEVER" else "Not Enough Evidence"
-    )
+def _rng(active_dataset, condition):
+    """Independent, reproducible random stream for each dataset and condition."""
+    seed = os.getenv("EXPERIMENT_RANDOM_SEED", "42")
+    return random.Random(f"{seed}:{active_dataset}:{condition}")
 
-    for row in base_claims:
-        new_row = copy.deepcopy(row)
-        new_row["label"] = nei_label  # Update ground truth
 
-        if active_dataset == "FEVER":
-            new_row["evidence"] = []
-        else:
-            # Keep the claim identity; just give it no knowledge store.
-            new_row["evidence_ids"] = []
+def _nei_label(active_dataset):
+    return "NOT ENOUGH INFO" if active_dataset == "FEVER" else "Not Enough Evidence"
 
-        dataset.append(new_row)
 
-    save_dataset(dataset, "missing", active_dataset)
+def _pages(row):
+    """Wikipedia pages a FEVER row cites as evidence (empty for AVeriTeC)."""
+    pages = set()
+    for evidence_set in row.get("evidence") or []:
+        for ev in evidence_set:
+            if len(ev) > 2 and ev[2] is not None:
+                pages.add(ev[2])
+    return pages
 
 
 def _has_real_evidence(row):
     """True if a FEVER row points to at least one actual Wikipedia sentence."""
-    for evidence_set in row.get("evidence") or []:
-        for ev in evidence_set:
-            if len(ev) > 2 and ev[2] is not None:
-                return True
-    return False
+    return bool(_pages(row))
+
+
+def _donors(base_claims, active_dataset):
+    """Claims whose evidence can be given to another claim."""
+    if active_dataset == "FEVER":
+        return [row for row in base_claims if _has_real_evidence(row)]
+    return list(base_claims)
+
+
+def _unrelated(row, donors, active_dataset):
+    """Donors that are a different claim and (FEVER) share no Wikipedia page."""
+    own_id = row.get("internal_id")
+    own_pages = _pages(row) if active_dataset == "FEVER" else set()
+    return [
+        d
+        for d in donors
+        if d.get("internal_id") != own_id and not (own_pages & _pages(d))
+    ]
+
+
+def generate_missing_dataset(base_claims, active_dataset):
+    """No evidence at all. The only correct answer is 'not enough evidence'."""
+    dataset = []
+    for row in base_claims:
+        new_row = copy.deepcopy(row)
+        new_row["original_label"] = row.get("label")
+        new_row["label"] = _nei_label(active_dataset)
+        new_row["evidence_ids"] = []
+        dataset.append(new_row)
+    save_dataset(dataset, "missing", active_dataset)
+
+
+def generate_irrelevant_dataset(base_claims, active_dataset):
+    """The claim's evidence is replaced by the evidence of an unrelated claim.
+
+    The evidence says nothing about the claim, so the correct answer is 'not
+    enough evidence'. A system that still answers Supported/Refuted is using
+    its own knowledge instead of the evidence it was given.
+    """
+    rng = _rng(active_dataset, "irrelevant")
+    donors = _donors(base_claims, active_dataset)
+    dataset = []
+    for row in base_claims:
+        new_row = copy.deepcopy(row)
+        candidates = _unrelated(row, donors, active_dataset)
+        new_row["original_label"] = row.get("label")
+        new_row["label"] = _nei_label(active_dataset)
+        new_row["evidence_ids"] = (
+            [rng.choice(candidates)["internal_id"]] if candidates else []
+        )
+        dataset.append(new_row)
+    save_dataset(dataset, "irrelevant", active_dataset)
 
 
 def generate_noisy_dataset(base_claims, active_dataset):
-    """
-    TRAP 2: NOISY EVIDENCE
-    FEVER: Appends random evidence blocks directly.
-    AVeriTeC: Adds a 'noisy_ids' array.
-    """
+    """The claim keeps its evidence; the evidence of 3 unrelated claims is added."""
+    rng = _rng(active_dataset, "noisy")
+    donors = _donors(base_claims, active_dataset)
     dataset = []
-
-    if active_dataset == "FEVER":
-        # Noise comes from the original evidence of OTHER claims that point to
-        # real Wikipedia sentences (NEI rows carry empty placeholders).
-        noise_pool = [
-            (i, copy.deepcopy(row["evidence"]))
-            for i, row in enumerate(base_claims)
-            if _has_real_evidence(row)
-        ]
-    else:
-        all_ids = [row.get("internal_id") for row in base_claims]
-
-    for i, row in enumerate(base_claims):
+    for row in base_claims:
         new_row = copy.deepcopy(row)
-
-        if active_dataset == "FEVER":
-            current_evidence = new_row.get("evidence", [])
-            candidates = [ev for j, ev in noise_pool if j != i]
-            noise = random.sample(candidates, 3)
-            for noise_block in noise:
-                current_evidence.extend(copy.deepcopy(noise_block))
-            new_row["evidence"] = current_evidence
-
-        elif active_dataset == "AVERITEC":
-            # Pass instructions to the retriever to grab extra noise (excluding itself)
-            candidate_ids = [cid for cid in all_ids if cid != row.get("internal_id")]
-            new_row["noisy_ids"] = random.sample(candidate_ids, 3)
-
+        candidates = _unrelated(row, donors, active_dataset)
+        chosen = rng.sample(candidates, min(NOISE_CLAIMS, len(candidates)))
+        new_row["noisy_ids"] = [c["internal_id"] for c in chosen]
         dataset.append(new_row)
-
     save_dataset(dataset, "noisy", active_dataset)
 
 
 def generate_conflicting_dataset(base_claims, active_dataset):
-    """
-    TRAP 3: CONFLICTING EVIDENCE
-    FEVER: Injects evidence from opposite labels.
-    AVeriTeC: Keeps the original internal_id and adds a 'conflict_ids' array from an opposite claim.
-    """
-    dataset = []
-
-    # Map labels dynamically
+    """Adds the evidence of one claim with the opposite label (see module note)."""
+    rng = _rng(active_dataset, "conflicting")
     supports_label = "SUPPORTS" if active_dataset == "FEVER" else "Supported"
     refutes_label = "REFUTES" if active_dataset == "FEVER" else "Refuted"
+    donors = _donors(base_claims, active_dataset)
+    opposite = {
+        supports_label: [d for d in donors if d["label"] == refutes_label],
+        refutes_label: [d for d in donors if d["label"] == supports_label],
+    }
 
-    supports_rows = [row for row in base_claims if row["label"] == supports_label]
-    refutes_rows = [row for row in base_claims if row["label"] == refutes_label]
-
+    dataset = []
     for row in base_claims:
         new_row = copy.deepcopy(row)
-
-        if row["label"] == supports_label and refutes_rows:
-            conflict_source = random.choice(refutes_rows)
-            if active_dataset == "FEVER":
-                new_row.setdefault("evidence", []).extend(
-                    copy.deepcopy(conflict_source.get("evidence", []))
-                )
-            else:
-                new_row["conflict_ids"] = [conflict_source["internal_id"]]
-
-        elif row["label"] == refutes_label and supports_rows:
-            conflict_source = random.choice(supports_rows)
-            if active_dataset == "FEVER":
-                new_row.setdefault("evidence", []).extend(
-                    copy.deepcopy(conflict_source.get("evidence", []))
-                )
-            else:
-                new_row["conflict_ids"] = [conflict_source["internal_id"]]
-
+        candidates = _unrelated(row, opposite.get(row["label"], []), active_dataset)
+        if candidates:
+            new_row["conflict_ids"] = [rng.choice(candidates)["internal_id"]]
         dataset.append(new_row)
-
     save_dataset(dataset, "conflicting", active_dataset)
 
 
-if __name__ == "__main__":
-    logger.info("Starting Robustness Dataset Generation for ALL datasets...")
+GENERATORS = {
+    "missing": generate_missing_dataset,
+    "irrelevant": generate_irrelevant_dataset,
+    "noisy": generate_noisy_dataset,
+    "conflicting": generate_conflicting_dataset,
+}
 
-    datasets_to_process = ["FEVER", "AVERITEC"]
 
-    for dataset_name in datasets_to_process:
+def generate_all(datasets=("FEVER", "AVERITEC")):
+    for dataset_name in datasets:
         logger.info(f"--- Processing {dataset_name} ---")
-
-        # Temporarily override the OS environment variable so DatasetManager picks it up
         os.environ["EXPERIMENT_ACTIVE_DATASET"] = dataset_name
-
-        # Instantiate a fresh manager for this specific dataset
         manager = DatasetManager()
 
         try:
-            # Load the entire dataset (no max_claims limit)
-            claims = manager.load_data()
-
+            claims = manager.load_data(max_claims=0)  # 0 = always the full file
             if not claims:
                 logger.warning(f"No claims loaded for {dataset_name}. Skipping...")
                 continue
-
-            generate_missing_dataset(claims, dataset_name)
-            generate_noisy_dataset(claims, dataset_name)
-            generate_conflicting_dataset(claims, dataset_name)
-
-            target_log_dir = (
-                FEVER_ROBUSTNESS_DIR
-                if dataset_name == "FEVER"
-                else AVERITEC_ROBUSTNESS_DIR
-            )
+            if any("evidence_ids" in c or "noisy_ids" in c for c in claims):
+                raise ValueError(
+                    f"{dataset_name}: the dataset path points to a perturbed file. "
+                    "Set the *_DATASET_PATH variable to the standard dataset."
+                )
+            for condition in CONDITIONS:
+                GENERATORS[condition](claims, dataset_name)
             logger.info(
-                f"All 3 robustness datasets are ready and safely stored in {target_log_dir}"
+                f"Robustness datasets for {dataset_name} stored in "
+                f"{robustness_dir(dataset_name)}"
             )
         except Exception as e:
             logger.exception(f"Failed to generate datasets for {dataset_name}: {e}")
+            raise
 
-    logger.info("=" * 40)
-    logger.info("ROBUSTNESS GENERATION COMPLETE!")
+
+if __name__ == "__main__":
+    logger.info("Starting robustness dataset generation...")
+    generate_all()
+    logger.info("Robustness generation complete.")

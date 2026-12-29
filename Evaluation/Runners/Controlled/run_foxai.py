@@ -1,5 +1,4 @@
 import os
-import sqlite3
 import time
 import uuid
 import dotenv
@@ -7,9 +6,9 @@ from llamacpp_client import load_models, set_alias_map
 from log import Logger
 
 from Evaluation.Utils.dataset_manager import DatasetManager
-from Evaluation.Utils.evidence import collect_averitec_sentences
+from Evaluation.Utils.evidence import EvidencePools
+from Evaluation.Utils.run_helpers import pause, save_no_evidence_result
 from Utils.prompt_manager import get_dataset_response_format_instructions
-from Evaluation.Utils.averitec_retriever import AVeriTeCKnowledgeRetriever
 from Preprocessor.preprocessing_pipeline import Preprocessing_Pipeline
 from GraphRAG.rag_pipeline import RAG_Pipeline
 from Database.data_entities import Claim, Answer, Experiment
@@ -26,42 +25,7 @@ load_models([model_alias])
 logger = Logger("Fox-AI-Controlled").get_logger()
 
 
-def extract_perfect_evidence(evidence_data, wiki_cursor):
-    """
-    Parses the FEVER evidence JSON, queries the SQLite DB, and extracts the exact text.
-    """
-    extracted_text = ""
-
-    for evidence_set in evidence_data:
-        for ev in evidence_set:
-            page_id = ev[2]
-            sentence_num = str(ev[3])
-
-            if page_id is None:
-                continue
-
-            wiki_cursor.execute(
-                "SELECT lines FROM wiki_articles WHERE page_id = ?", (page_id,)
-            )
-            result = wiki_cursor.fetchone()
-
-            if result:
-                raw_lines = result[0]
-                sentences = raw_lines.split("\n")
-                for sentence in sentences:
-                    parts = sentence.split("\t")
-                    if parts[0] == sentence_num and len(parts) > 1:
-                        extracted_text += parts[1] + " "
-                        break
-
-    return extracted_text.strip()
-
-
 def run_controlled_experiment():
-    wiki_conn = None
-    wiki_cursor = None
-    averitec_retriever = None
-
     successful_runs = 0
     failed_runs = 0
 
@@ -82,16 +46,11 @@ def run_controlled_experiment():
         logger.info(f"Experiment Type: {metadata['experiment_type']}")
         logger.info(f"Using Metadata Super Query: {use_meta}")
 
-        if active_dataset == "FEVER":
-            wiki_db_path = os.getenv(
-                "FEVER_WIKIPEDIA_DB_PATH",
-                "Datasets/FEVER/fever_wiki.db",
-            )
-            wiki_conn = sqlite3.connect(wiki_db_path)
-            wiki_cursor = wiki_conn.cursor()
-
-        elif active_dataset == "AVERITEC":
-            averitec_retriever = AVeriTeCKnowledgeRetriever()
+        # The same evidence pool for every controlled system (see Evaluation/Utils/evidence.py)
+        evidence_pools = EvidencePools(
+            active_dataset, metadata["experiment_type"], use_meta
+        )
+        logger.info(f"Evidence pools: {evidence_pools.path} ({len(evidence_pools)} claims)")
 
         preprocessor = Preprocessing_Pipeline()
         rag = RAG_Pipeline()
@@ -134,30 +93,9 @@ def run_controlled_experiment():
 
                 current_stage = "evidence_retrieval"
 
-                # --- Extract Evidence Dynamically ---
-                perfect_evidence = ""
-                if active_dataset == "FEVER":
-                    evidence_data = data.get("evidence", [])
-                    logger.info(f"Raw Evidence Array from FEVER: {evidence_data}")
-                    perfect_evidence = extract_perfect_evidence(
-                        evidence_data, wiki_cursor
-                    )
-
-                elif active_dataset == "AVERITEC" and averitec_retriever is not None:
-                    claim_id_internal = data.get("internal_id")
-                    all_sentences = collect_averitec_sentences(averitec_retriever, data)
-
-                    if all_sentences:
-                        from rank_bm25 import BM25Okapi
-
-                        tokenized_corpus = [s.lower().split() for s in all_sentences]
-                        bm25 = BM25Okapi(tokenized_corpus)
-                        tokenized_query = search_query.lower().split()
-
-                        top_sentences = bm25.get_top_n(
-                            tokenized_query, all_sentences, n=30
-                        )
-                        perfect_evidence = " ".join(top_sentences)
+                # --- Shared evidence pool ---
+                pool_sentences = evidence_pools.sentences(data.get("internal_id"))
+                perfect_evidence = " ".join(pool_sentences)
 
                 if not perfect_evidence and ground_truth != nei_label:
                     logger.warning(
@@ -178,40 +116,16 @@ def run_controlled_experiment():
                         title="[NEI] " + claim_text[:30] + "...",
                         claim_id=claim_id,
                     )
-
-                    predicted_label = nei_label
-                    query_result = f"VERDICT: {nei_label}\nREASONING: No evidence provided by the dataset."
-
-                    Answer(claim_id=claim_id, answer=query_result, graphs_folder=None)
-
-                    Experiment(
-                        claim_id=claim_id,
-                        dataset_claim_id=data.get("internal_id"),
-                        predicted_label=predicted_label,
-                        ground_truth=ground_truth,
-                        latencies={
-                            "preprocessor": 0.0,
-                            "retrieval": 0.0,
-                            "generation": 0.0,
-                        },
-                        tokens={"preprocessor": 0, "retrieval": 0, "generation": 0},
-                        calls={"preprocessor": 0, "retrieval": 0, "generation": 0},
-                        evidence_data={
-                            "claim_text": claim_text,
-                            "raw_sources": [],
-                            "query_result": query_result,
-                        },
+                    save_no_evidence_result(
                         system_type="FoxAI-GraphRAG",
-                        environment=metadata["environment"],
-                        dataset_name=metadata["dataset_name"],
-                        experiment_type=metadata["experiment_type"],
-                        use_metadata=use_meta,
+                        metadata=metadata,
+                        data=data,
+                        claim_id=claim_id,
+                        claim_text=claim_text,
+                        ground_truth=ground_truth,
+                        use_meta=use_meta,
                     )
-
                     successful_runs += 1
-
-                    logger.info("Sleeping for 5 seconds before next claim...")
-                    time.sleep(5)
                     continue
 
                 # --- NORMAL PIPELINE ---
@@ -397,8 +311,7 @@ def run_controlled_experiment():
                 else:
                     successful_runs += 1
 
-                logger.info("Sleeping for 5 seconds before next claim...")
-                time.sleep(5)
+                pause()
 
             except Exception as e:
                 logger.exception(f"Error processing claim {line_number + 1}: {e}")
@@ -443,10 +356,6 @@ def run_controlled_experiment():
         logger.exception(f"Could not find dataset files. {e}")
     except Exception as e:
         logger.exception(f"Fatal error during controlled experiment: {e}")
-    finally:
-        if wiki_conn:
-            wiki_conn.close()
-
     logger.info("=" * 20)
     logger.info("CONTROLLED EXPERIMENT COMPLETE!")
     logger.info(f"Successfully processed: {successful_runs}")

@@ -1,8 +1,6 @@
 """Checks for the evaluation fixes. Run with:  python -m pytest tests/ -q
 They use small synthetic data: no dataset, LLM or Neo4j is needed."""
 
-import copy
-import random
 import sqlite3
 
 import pytest
@@ -28,59 +26,6 @@ from Evaluation.Utils.labels import INVALID_LABEL, normalize_label
 )
 def test_normalize_label(raw, dataset, expected):
     assert normalize_label(raw, dataset) == expected
-
-
-def _fever_claims(n=12):
-    claims = []
-    for i in range(n):
-        label = ["SUPPORTS", "REFUTES", "NOT ENOUGH INFO"][i % 3]
-        page = None if label == "NOT ENOUGH INFO" else f"Page_{i}"
-        claims.append(
-            {"claim": f"claim {i}", "label": label, "internal_id": str(i),
-             "evidence": [[[i, i, page, 0 if page else None]]]}
-        )
-    return claims
-
-
-@pytest.fixture
-def generator(monkeypatch):
-    gen = pytest.importorskip("Evaluation.Setup.generate_robustness_datasets")
-    saved = {}
-    monkeypatch.setattr(gen, "save_dataset", lambda data, name, ds: saved.__setitem__(name, data))
-    gen.saved = saved
-    return gen
-
-
-def test_generators_do_not_modify_the_base_claims(generator):
-    random.seed(1)
-    base = _fever_claims()
-    original = copy.deepcopy(base)
-    generator.generate_missing_dataset(base, "FEVER")
-    generator.generate_noisy_dataset(base, "FEVER")
-    generator.generate_conflicting_dataset(base, "FEVER")
-    assert base == original
-
-
-def test_noise_is_three_blocks_of_other_claims_and_does_not_accumulate(generator):
-    random.seed(1)
-    base = _fever_claims()
-    generator.generate_noisy_dataset(base, "FEVER")
-    for row, src in zip(generator.saved["noisy"], base):
-        assert row["evidence"][:1] == src["evidence"]          # own evidence kept
-        assert len(row["evidence"]) == 4                       # + exactly 3 blocks
-        pages = [ev[2] for block in row["evidence"][1:] for ev in block]
-        assert all(p is not None for p in pages)                # noise is real text
-        assert src["evidence"][0][0][2] not in pages            # never its own page
-
-
-def test_conflicting_is_built_on_clean_claims(generator):
-    random.seed(1)
-    base = _fever_claims()
-    generator.generate_noisy_dataset(base, "FEVER")
-    generator.generate_conflicting_dataset(base, "FEVER")
-    for row in generator.saved["conflicting"]:
-        expected = 1 if row["label"] == "NOT ENOUGH INFO" else 2
-        assert len(row["evidence"]) == expected
 
 
 def _make_db(path, rows):
@@ -155,18 +100,6 @@ def test_report_reads_a_folder_of_databases(tmp_path):
     assert s.loc["q1", "n_claims"] == 4 and s.loc["q3", "n_claims"] == 2
 
 
-def test_every_perturbation_field_is_read_by_the_controlled_runners():
-    """All controlled runners load AVeriTeC evidence through the same function."""
-    import pathlib
-
-    runners = list(pathlib.Path("Evaluation/Runners/Controlled").glob("run_*.py"))
-    assert len(runners) == 4
-    for runner in runners:
-        source = runner.read_text(encoding="utf-8")
-        assert "collect_averitec_sentences(averitec_retriever, data)" in source, runner.name
-        assert "get_evidence_for_claim" not in source, runner.name
-
-
 class _FakeRetriever:
     def get_evidence_for_claim(self, store_id):
         return [] if store_id == "empty" else [f"sentence of {store_id}"]
@@ -187,33 +120,6 @@ def test_averitec_evidence_follows_the_dataset_fields(row, expected):
     from Evaluation.Utils.evidence import collect_averitec_sentences
 
     assert collect_averitec_sentences(_FakeRetriever(), row) == expected
-
-
-def _averitec_claims(n=8):
-    labels = ["Supported", "Refuted", "Not Enough Evidence", "Conflicting Evidence/Cherrypicking"]
-    return [{"claim": f"c{i}", "label": labels[i % 4], "internal_id": str(i)} for i in range(n)]
-
-
-def test_averitec_perturbations_keep_the_claim_identity(generator):
-    from Evaluation.Utils.evidence import averitec_store_ids
-
-    random.seed(1)
-    base = _averitec_claims()
-    generator.generate_missing_dataset(base, "AVERITEC")
-    generator.generate_noisy_dataset(base, "AVERITEC")
-    generator.generate_conflicting_dataset(base, "AVERITEC")
-
-    for name in ("missing", "noisy", "conflicting"):
-        assert [r["internal_id"] for r in generator.saved[name]] == [r["internal_id"] for r in base]
-
-    assert all(averitec_store_ids(r) == [] for r in generator.saved["missing"])
-    for r in generator.saved["noisy"]:
-        ids = averitec_store_ids(r)
-        assert ids[0] == r["internal_id"] and len(ids) == 4 and r["internal_id"] not in ids[1:]
-    for r in generator.saved["conflicting"]:
-        ids = averitec_store_ids(r)
-        expected = 2 if r["label"] in ("Supported", "Refuted") else 1
-        assert ids[0] == r["internal_id"] and len(ids) == expected
 
 
 def test_experiment_records_claim_id_and_run_configuration(tmp_path, monkeypatch):
@@ -257,3 +163,23 @@ def test_experiment_records_claim_id_and_run_configuration(tmp_path, monkeypatch
     ).fetchall()
     conn.close()
     assert rows == [("42", "q1", "llama33-70b", "bge-base", 3)] * 2
+
+
+def test_summarizer_does_not_overwrite_the_launcher_settings(tmp_path, monkeypatch):
+    """FoxAI builds a Summarizer after the launcher has set the cell's paths.
+    Loading key.env there must not replace them: otherwise FoxAI would write to
+    the database named in key.env instead of the replicate's one."""
+    import os
+
+    import pytest
+
+    pytest.importorskip("langchain_core")
+    from Preprocessor.summarizer import Summarizer
+
+    env_file = tmp_path / "key.env"
+    env_file.write_text("SQLDB_PATH=from_key_env.db\nLLM_MODEL_ALIAS=model-in-key-env\n")
+    monkeypatch.setenv("SQLDB_PATH", "replicate.db")
+    monkeypatch.setenv("LLM_MODEL_ALIAS", "model-of-the-campaign")
+    summarizer = Summarizer(env_file=str(env_file))
+    assert os.environ["SQLDB_PATH"] == "replicate.db"
+    assert summarizer.model_alias == "model-of-the-campaign"

@@ -37,8 +37,17 @@ class DatasetManager:
         )
 
     def load_data(self, max_claims=None):
-        """Intelligently loads either JSONL (FEVER) or JSON Array (AVeriTeC).
-        If max_claims is None, it loads the entire dataset."""
+        """Loads either JSONL (FEVER) or JSON Array (AVeriTeC).
+
+        max_claims: None = use EXPERIMENT_MAX_CLAIMS from the environment
+        (unset or 0 means the whole dataset); 0 = always the whole dataset;
+        N > 0 = the first N claims.
+        """
+        if max_claims is None:
+            env_limit = os.getenv("EXPERIMENT_MAX_CLAIMS", "").strip()
+            max_claims = int(env_limit) if env_limit.isdigit() else 0
+        max_claims = max_claims if max_claims and max_claims > 0 else None
+
         data_list = []
 
         if self.active_dataset == "FEVER":

@@ -16,7 +16,7 @@ def get_dataset_response_format_instructions(dataset_name: str) -> str:
     elif dataset == "AVERITEC":
         return """
         You must format your response EXACTLY like this:
-        VERDICT: [Supported or Refuted or Not Enough Evidence or Conflicting Evidence/Cherry-picking]
+        VERDICT: [Supported or Refuted or Not Enough Evidence or Conflicting Evidence/Cherrypicking]
         REASONING: [Your brief explanation citing the provided evidence]
         
         RULES FOR VERDICT:

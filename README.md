@@ -326,6 +326,15 @@ See [Evaluation Framework](#evaluation) section for running scientific benchmark
 
 ## Evaluation
 
+> **Running the experiment campaign:** follow [`RUNBOOK.md`](RUNBOOK.md). The
+> experiments are launched by `run_campaign.sh` from a configuration file in
+> `cluster/`; the design of the comparison (shared evidence pools, conditions,
+> known limits) is described in
+> [`Evaluation/README_validity.md`](Evaluation/README_validity.md). The
+> per-script commands below remain valid for single runs, but the controlled
+> runners now require the evidence pools
+> (`python -m Evaluation.Setup.build_evidence_pools`).
+
 The evaluation code lives under the `Evaluation/` folder and is split into five parts:
 
 - `Evaluation/Setup/` for dataset preparation, indexing, and create robustness datasets

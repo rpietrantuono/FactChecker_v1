@@ -1,16 +1,12 @@
 import os
-import sqlite3
 import time
 import uuid
-import re
 import dotenv
-from typing import List
 from llamacpp_client import ChatLlamaCppServer, load_models, set_alias_map
 from langchain_core.messages import HumanMessage
 from log import Logger
 
 # --- LangChain Imports ---
-from langchain_core.retrievers import BaseRetriever
 from langchain_core.documents import Document
 from langchain.retrievers.document_compressors import EmbeddingsFilter
 from langchain.retrievers import ContextualCompressionRetriever
@@ -18,9 +14,9 @@ from langchain_community.retrievers import BM25Retriever
 
 # --- Import Pipeline Components ---
 from Evaluation.Utils.dataset_manager import DatasetManager
-from Evaluation.Utils.evidence import collect_averitec_sentences
+from Evaluation.Utils.evidence import EvidencePools
+from Evaluation.Utils.run_helpers import retrieval_top_n, save_no_evidence_result
 from Utils.prompt_manager import get_dataset_response_format_instructions
-from Evaluation.Utils.averitec_retriever import AVeriTeCKnowledgeRetriever
 from Database.data_entities import Claim, Answer, Experiment
 from Utils.embedding_handler import get_embedding_model
 
@@ -35,47 +31,6 @@ load_models([model_alias])
 
 # Initialize llama.cpp configuration
 logger = Logger("HybridRAG-Controlled").get_logger()
-
-
-# ====================================================================
-# 1. THE CUSTOM SQLITE RETRIEVER (STAGE 1: BM25 / FAST & CHEAP)
-# ====================================================================
-class SQLiteFTS5Retriever(BaseRetriever):
-    db_path: str
-    top_k: int = 50  # Grab 50 docs quickly using keyword matching
-
-    def _get_relevant_documents(
-        self, query: str, *, run_manager=None
-    ) -> List[Document]:
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-
-        clean_query = re.sub(r"[^a-zA-Z0-9\s]", "", query).strip()
-
-        cursor.execute(
-            """
-            SELECT page_id, lines FROM wiki_fts 
-            WHERE wiki_fts MATCH ? 
-            ORDER BY rank 
-            LIMIT ?
-        """,
-            (clean_query, self.top_k),
-        )
-
-        rows = cursor.fetchall()
-        conn.close()
-
-        # Convert SQLite rows into LangChain Document objects
-        return [
-            Document(
-                page_content=f"--- Article: {row[0]} ---\n{row[1][:1200]}...",
-                metadata={"source": row[0]},
-            )
-            for row in rows
-        ]
-
-
-# ====================================================================
 
 
 def get_hybrid_verdict(claim_text, retrieved_evidence, response_format_instructions):
@@ -139,21 +94,15 @@ def run_hybrid_baseline():
         )
 
         embeddings = get_embedding_model()
-        embeddings_filter = EmbeddingsFilter(embeddings=embeddings, k=2)
+        # Stage 2 keeps the top-N sentences by embedding similarity.
+        embeddings_filter = EmbeddingsFilter(embeddings=embeddings, k=retrieval_top_n())
+        first_stage_k = int(os.getenv("HYBRID_FIRST_STAGE_K", "20"))
 
-        hybrid_rag_retriever = None
-        averitec_retriever = None
-
-        if active_dataset == "FEVER":
-            wiki_db_path = os.getenv(
-                "FEVER_WIKIPEDIA_DB_PATH", "Datasets/FEVER/fever_wiki.db"
-            )
-            hybrid_rag_retriever = ContextualCompressionRetriever(
-                base_compressor=embeddings_filter,
-                base_retriever=SQLiteFTS5Retriever(db_path=wiki_db_path),
-            )
-        elif active_dataset == "AVERITEC":
-            averitec_retriever = AVeriTeCKnowledgeRetriever()
+        # The same evidence pool for every controlled system (see Evaluation/Utils/evidence.py)
+        evidence_pools = EvidencePools(
+            active_dataset, metadata["experiment_type"], use_meta
+        )
+        logger.info(f"Evidence pools: {evidence_pools.path} ({len(evidence_pools)} claims)")
 
         claims_data = dataset_manager.load_data()
 
@@ -197,43 +146,36 @@ def run_hybrid_baseline():
 
                 logger.info("Extracting and Re-ranking...")
                 t0 = time.time()
-                best_docs = []
+                # --- Shared evidence pool: BM25 first stage, embedding re-ranking ---
+                pool_sentences = evidence_pools.sentences(data.get("internal_id"))
 
-                if active_dataset == "FEVER":
-                    if hybrid_rag_retriever is None:
-                        raise RuntimeError(
-                            "FEVER Retriever was not properly initialized."
-                        )
-                    best_docs = hybrid_rag_retriever.invoke(search_query)
+                if not pool_sentences:
+                    save_no_evidence_result(
+                        system_type="HybridRAG",
+                        metadata=metadata,
+                        data=data,
+                        claim_id=claim_id,
+                        claim_text=claim_text,
+                        ground_truth=ground_truth,
+                        use_meta=use_meta,
+                    )
+                    successful_runs += 1
+                    continue
 
-                elif active_dataset == "AVERITEC":
-                    if averitec_retriever is None:
-                        raise RuntimeError(
-                            "AVeriTeC Retriever was not properly initialized."
-                        )
-
-                    claim_id_internal = data.get("internal_id")
-                    sentences = collect_averitec_sentences(averitec_retriever, data)
-
-                    if sentences:
-                        docs = [
-                            Document(
-                                page_content=s,
-                                metadata={
-                                    "source": f"AVeriTeC Store ID: {claim_id_internal}"
-                                },
-                            )
-                            for s in sentences
-                        ]
-                        bm25_retriever = BM25Retriever.from_documents(docs)
-                        bm25_retriever.k = 50
-
-                        # 3. STAGE 2: Heavy Semantic Re-ranking (Filter 50 down to 2)
-                        compression_retriever = ContextualCompressionRetriever(
-                            base_compressor=embeddings_filter,
-                            base_retriever=bm25_retriever,
-                        )
-                        best_docs = compression_retriever.invoke(search_query)
+                docs = [
+                    Document(
+                        page_content=sentence,
+                        metadata={"source": f"{active_dataset} evidence"},
+                    )
+                    for sentence in pool_sentences
+                ]
+                bm25_retriever = BM25Retriever.from_documents(docs)
+                bm25_retriever.k = min(first_stage_k, len(docs))
+                compression_retriever = ContextualCompressionRetriever(
+                    base_compressor=embeddings_filter,
+                    base_retriever=bm25_retriever,
+                )
+                best_docs = compression_retriever.invoke(search_query)
 
                 latency_retrieval = time.time() - t0
 

@@ -7,6 +7,7 @@ from langchain_core.messages import HumanMessage
 from log import Logger
 
 from Evaluation.Utils.dataset_manager import DatasetManager
+from Evaluation.Utils.run_helpers import pause
 from Utils.prompt_manager import get_dataset_response_format_instructions
 from Database.data_entities import Claim, Answer, Experiment
 
@@ -232,7 +233,7 @@ def run_closed_book_baseline():
                 else:
                     successful_runs += 1
 
-                time.sleep(2)
+                pause()
 
             except Exception as e:
                 logger.exception(f"Error processing claim {line_number + 1}: {e}")

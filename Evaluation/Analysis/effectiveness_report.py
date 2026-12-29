@@ -16,7 +16,9 @@ Reads the `experiments` table and writes four CSV files:
 Usage:
   python -m Evaluation.Analysis.effectiveness_report --db Outputs/ --out results/report
 
---db is one SQLite file or a folder of them (q1.db ... q4.db).
+--db is one SQLite file or a folder; a folder is searched recursively, so
+both Outputs/ (q1.db ... q4.db) and Outputs/runs/ (q1/rep_1/fact_checker.db ...)
+work. Replicates of the same configuration are pooled claim by claim.
 
 It needs no new runs: it works on the experiments already stored.
 
@@ -78,16 +80,17 @@ def _read_one_db(db_path):
 def load_experiments(db_path):
     """db_path: one SQLite file, or a folder of them (e.g. Outputs/ with q1.db..q4.db)."""
     if os.path.isdir(db_path):
-        files = sorted(glob.glob(os.path.join(db_path, "*.db")))
+        files = sorted(glob.glob(os.path.join(db_path, "**", "*.db"), recursive=True))
         if not files:
-            raise SystemExit(f"No .db files found in {db_path}")
+            raise SystemExit(f"No .db files found under {db_path}")
     else:
         files = [db_path]
 
     frames = []
     for f in files:
         frame = _read_one_db(f)
-        frame["source_db"] = os.path.splitext(os.path.basename(f))[0]
+        name = os.path.relpath(f, db_path) if os.path.isdir(db_path) else os.path.basename(f)
+        frame["source_db"] = os.path.splitext(name)[0]
         frames.append(frame)
     df = pd.concat(frames, ignore_index=True)
     exp_cols = list(df.columns)
@@ -116,8 +119,9 @@ def load_experiments(db_path):
     df["no_llm_call"] = (
         df[call_cols].fillna(0).sum(axis=1).eq(0) if call_cols else False
     )
-    extra = [c for c in OPTIONAL_GROUP_COLS if c in exp_cols]
-    # Several databases without a model column: keep them apart by file name.
+    extra = [c for c in OPTIONAL_GROUP_COLS if c in exp_cols and df[c].notna().any()]
+    # Several databases that do not say which model produced them: keep them
+    # apart by file name. Replicates of one configuration are pooled by claim.
     if len(files) > 1 and "quarter" not in extra and "llm_model" not in extra:
         extra = ["source_db"] + extra
     return df, extra

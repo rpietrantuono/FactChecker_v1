@@ -19,7 +19,7 @@ class Summarizer:
             model_alias (str): The specified model alias for llama.cpp.
         """
         self.logger = Logger(self.__class__.__name__).get_logger()
-        dotenv.load_dotenv(env_file, override=True)
+        dotenv.load_dotenv(env_file, override=False)
         self.model_alias = os.getenv("LLM_MODEL_ALIAS", "meta-llama-3")
 
     def claim_title_summarize(self, text, max_tokens=1024, temperature=0.0, stop=None):

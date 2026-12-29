@@ -1,19 +1,16 @@
 import os
-import sqlite3
 import time
 import uuid
-import re
 import dotenv
 from llamacpp_client import ChatLlamaCppServer, load_models, set_alias_map
 from langchain_core.messages import HumanMessage
 from log import Logger
 
 from Evaluation.Utils.dataset_manager import DatasetManager
-from Evaluation.Utils.evidence import collect_averitec_sentences
+from Evaluation.Utils.evidence import EvidencePools, bm25_top
+from Evaluation.Utils.run_helpers import pause, retrieval_top_n, save_no_evidence_result
 from Utils.prompt_manager import get_dataset_response_format_instructions
-from Evaluation.Utils.averitec_retriever import AVeriTeCKnowledgeRetriever
 from Database.data_entities import Claim, Answer, Experiment
-from rank_bm25 import BM25Okapi
 
 dotenv.load_dotenv("key.env", override=False)
 
@@ -26,11 +23,6 @@ load_models([model_alias])
 
 # Configuration
 logger = Logger("SparseRAG-Controlled").get_logger()
-
-
-def clean_query_for_fts(text):
-    """Removes punctuation that breaks SQLite FTS syntax."""
-    return re.sub(r"[^a-zA-Z0-9\s]", "", text).strip()
 
 
 def get_bm25_verdict(claim_text, retrieved_evidence, response_format_instructions):
@@ -66,10 +58,6 @@ def get_bm25_verdict(claim_text, retrieved_evidence, response_format_instruction
 
 
 def run_sparse_baseline():
-    wiki_conn = None
-    wiki_cursor = None
-    averitec_retriever = None
-
     successful_runs = 0
     failed_runs = 0
 
@@ -90,14 +78,11 @@ def run_sparse_baseline():
         logger.info(f"Experiment Type: {metadata['experiment_type']}")
         logger.info(f"Using Metadata Super Query: {use_meta}")
 
-        if active_dataset == "FEVER":
-            wiki_db_path = os.getenv(
-                "FEVER_WIKIPEDIA_DB_PATH", "Datasets/FEVER/fever_wiki.db"
-            )
-            wiki_conn = sqlite3.connect(wiki_db_path)
-            wiki_cursor = wiki_conn.cursor()
-        elif active_dataset == "AVERITEC":
-            averitec_retriever = AVeriTeCKnowledgeRetriever()
+        # The same evidence pool for every controlled system (see Evaluation/Utils/evidence.py)
+        evidence_pools = EvidencePools(
+            active_dataset, metadata["experiment_type"], use_meta
+        )
+        logger.info(f"Evidence pools: {evidence_pools.path} ({len(evidence_pools)} claims)")
 
         claims_data = dataset_manager.load_data()
 
@@ -139,51 +124,27 @@ def run_sparse_baseline():
                 current_stage = "retrieval"
 
                 t0 = time.time()
-                formatted_results = []
+                # --- Shared evidence pool: keep the BM25 top-N sentences ---
+                pool_sentences = evidence_pools.sentences(data.get("internal_id"))
 
-                if active_dataset == "FEVER":
-                    if wiki_cursor is None:
-                        raise RuntimeError(
-                            "wiki_cursor is None: cannot query FEVER database"
-                        )
-                    else:
-                        clean_claim = clean_query_for_fts(search_query)
-                        wiki_cursor.execute(
-                            """
-                            SELECT page_id, lines FROM wiki_fts 
-                            WHERE wiki_fts MATCH ? 
-                            ORDER BY rank 
-                            LIMIT 2
-                            """,
-                            (clean_claim,),
-                        )
+                if not pool_sentences:
+                    save_no_evidence_result(
+                        system_type="SparseRAG",
+                        metadata=metadata,
+                        data=data,
+                        claim_id=claim_id,
+                        claim_text=claim_text,
+                        ground_truth=ground_truth,
+                        use_meta=use_meta,
+                    )
+                    successful_runs += 1
+                    continue
 
-                        for row in wiki_cursor.fetchall():
-                            formatted_results.append(
-                                {"title": row[0], "snippet": row[1][:1500]}
-                            )
-
-                elif active_dataset == "AVERITEC":
-                    claim_id_internal = data.get("internal_id")
-                    if averitec_retriever is None:
-                        raise RuntimeError(
-                            "averitec_retriever is None: cannot query AVERITEC database"
-                        )
-                    sentences = collect_averitec_sentences(averitec_retriever, data)
-
-                    if sentences:
-                        tokenized_corpus = [s.lower().split() for s in sentences]
-                        bm25 = BM25Okapi(tokenized_corpus)
-                        tokenized_query = search_query.lower().split()
-                        top_sentences = bm25.get_top_n(tokenized_query, sentences, n=2)
-
-                        for i, sentence in enumerate(top_sentences):
-                            formatted_results.append(
-                                {
-                                    "title": f"AVeriTeC Store ID: {claim_id_internal} (Rank {i+1})",
-                                    "snippet": sentence,
-                                }
-                            )
+                top_sentences = bm25_top(search_query, pool_sentences, retrieval_top_n())
+                formatted_results = [
+                    {"title": f"{active_dataset} evidence (Rank {i + 1})", "snippet": sentence}
+                    for i, sentence in enumerate(top_sentences)
+                ]
 
                 latency_retrieval = time.time() - t0
 
@@ -301,7 +262,7 @@ def run_sparse_baseline():
                 else:
                     successful_runs += 1
 
-                time.sleep(2)
+                pause()
 
             except Exception as e:
                 logger.exception(f"Error processing claim {line_number + 1}: {e}")
@@ -355,10 +316,6 @@ def run_sparse_baseline():
 
     except Exception as e:
         logger.exception(f"Fatal error during experiment: {e}")
-    finally:
-        if wiki_conn:
-            wiki_conn.close()
-
     logger.info("=" * 20)
     logger.info("SPARSE BASELINE COMPLETE!")
     logger.info(f"Successfully processed: {successful_runs}")
