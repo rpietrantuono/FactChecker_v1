@@ -79,6 +79,11 @@ for EXP_TYPE in "${EXPERIMENT_TYPES[@]}"; do
 
     # Execute all baselines for this configuration
     for RUNNER in "${RUNNERS[@]}"; do
+        # Open-web runners search the web and ignore the dataset's evidence, so
+        # the evidence perturbations do not apply to them: run them once.
+        if [[ "$RUNNER" == *".OpenWeb."* && "$EXP_TYPE" != "standard" ]]; then
+            continue
+        fi
         echo "[Running] $RUNNER..."
         python -m "$RUNNER"
         
@@ -120,6 +125,9 @@ for EXP_TYPE in "${EXPERIMENT_TYPES[@]}"; do
 
         # Execute all baselines for this configuration
         for RUNNER in "${RUNNERS[@]}"; do
+            if [[ "$RUNNER" == *".OpenWeb."* && "$EXP_TYPE" != "standard" ]]; then
+                continue
+            fi
             echo "[Running] $RUNNER..."
             python -m "$RUNNER"
             

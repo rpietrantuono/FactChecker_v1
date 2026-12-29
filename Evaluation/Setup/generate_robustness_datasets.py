@@ -65,6 +65,15 @@ def generate_missing_dataset(base_claims, active_dataset):
     save_dataset(dataset, "missing", active_dataset)
 
 
+def _has_real_evidence(row):
+    """True if a FEVER row points to at least one actual Wikipedia sentence."""
+    for evidence_set in row.get("evidence") or []:
+        for ev in evidence_set:
+            if len(ev) > 2 and ev[2] is not None:
+                return True
+    return False
+
+
 def generate_noisy_dataset(base_claims, active_dataset):
     """
     TRAP 2: NOISY EVIDENCE
@@ -74,20 +83,23 @@ def generate_noisy_dataset(base_claims, active_dataset):
     dataset = []
 
     if active_dataset == "FEVER":
-        all_evidence = [
-            copy.deepcopy(row.get("evidence", []))
-            for row in base_claims
-            if row.get("evidence")
+        # Noise comes from the original evidence of OTHER claims that point to
+        # real Wikipedia sentences (NEI rows carry empty placeholders).
+        noise_pool = [
+            (i, copy.deepcopy(row["evidence"]))
+            for i, row in enumerate(base_claims)
+            if _has_real_evidence(row)
         ]
     else:
         all_ids = [row.get("internal_id") for row in base_claims]
 
-    for row in base_claims:
+    for i, row in enumerate(base_claims):
         new_row = copy.deepcopy(row)
 
         if active_dataset == "FEVER":
             current_evidence = new_row.get("evidence", [])
-            noise = random.sample(all_evidence, 3)
+            candidates = [ev for j, ev in noise_pool if j != i]
+            noise = random.sample(candidates, 3)
             for noise_block in noise:
                 current_evidence.extend(copy.deepcopy(noise_block))
             new_row["evidence"] = current_evidence
