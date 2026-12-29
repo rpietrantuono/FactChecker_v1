@@ -190,6 +190,7 @@ def run_closed_book_baseline():
                 # --- LOG TO EXPERIMENTS DATABASE ---
                 Experiment(
                     claim_id=claim_id,
+                    dataset_claim_id=data.get("internal_id"),
                     predicted_label=predicted_label,
                     ground_truth=ground_truth,
                     latencies={
@@ -240,6 +241,7 @@ def run_closed_book_baseline():
                     if claim_id is not None:
                         Experiment(
                             claim_id=claim_id,
+                            dataset_claim_id=data.get("internal_id"),
                             predicted_label="Error",
                             ground_truth=ground_truth,
                             latencies={

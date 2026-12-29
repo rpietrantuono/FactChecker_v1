@@ -90,6 +90,7 @@ def run_experiment():
 
                     Experiment(
                         claim_id=claim_id,
+                        dataset_claim_id=data.get("internal_id"),
                         predicted_label=res_data.get("predicted_label"),
                         ground_truth=ground_truth,
                         latencies=latencies,
@@ -137,6 +138,7 @@ def run_experiment():
                     if claim_id is not None:
                         Experiment(
                             claim_id=claim_id,
+                            dataset_claim_id=data.get("internal_id"),
                             predicted_label="Error",
                             ground_truth=ground_truth,
                             latencies=latencies,
@@ -180,6 +182,7 @@ def run_experiment():
                     try:
                         Experiment(
                             claim_id=claim_id,
+                            dataset_claim_id=data.get("internal_id"),
                             predicted_label="Error",
                             ground_truth=ground_truth,
                             latencies=latencies,

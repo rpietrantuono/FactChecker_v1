@@ -179,11 +179,26 @@ class Experiment:
         error_details=None,
         experiment_id=None,
         db=None,
+        dataset_claim_id=None,
     ):
         self.logger = Logger(self.__class__.__name__).get_logger()
         self.db = db if db else Database()
         self.id = experiment_id if experiment_id else str(uuid.uuid4())
         self.claim_id = claim_id
+
+        # Identity of the claim in the dataset: the same value for every system,
+        # condition and replicate, so results can be paired claim by claim.
+        self.dataset_claim_id = (
+            None if dataset_claim_id is None else str(dataset_claim_id)
+        )
+        # Run configuration, read from the environment set by the launcher.
+        self.quarter = os.environ.get("EXPERIMENT_QUARTER")
+        self.llm_model = os.environ.get("LLM_MODEL_NAME") or os.environ.get(
+            "LLM_MODEL_ALIAS"
+        )
+        self.embedding_model = os.environ.get("EMBEDDING_MODEL_NAME")
+        replicate = os.environ.get("EXPERIMENT_REPLICATE")
+        self.replicate = int(replicate) if replicate and replicate.isdigit() else None
         self.predicted_label = predicted_label
         self.ground_truth = ground_truth
 
@@ -217,15 +232,36 @@ class Experiment:
 
         return file_path
 
+    RUN_COLUMNS = {
+        "dataset_claim_id": "TEXT",
+        "quarter": "TEXT",
+        "llm_model": "TEXT",
+        "embedding_model": "TEXT",
+        "replicate": "INTEGER",
+    }
+
+    def ensure_run_columns(self):
+        """Adds the run-configuration columns to databases created before them."""
+        existing = {
+            row[1] for row in self.db.fetch_all("PRAGMA table_info(experiments)")
+        }
+        for column, sql_type in self.RUN_COLUMNS.items():
+            if column not in existing:
+                self.db.execute_query(
+                    f"ALTER TABLE experiments ADD COLUMN {column} {sql_type}"
+                )
+
     def save_to_db(self):
+        self.ensure_run_columns()
         self.db.execute_query(
             """INSERT INTO experiments 
                (id, claim_id, predicted_label, ground_truth, system_type, environment, dataset_name, experiment_type, use_metadata,
                 latency_preprocessor, latency_retrieval, latency_generation, 
                 tokens_preprocessor, tokens_retrieval, tokens_generation,
                 calls_preprocessor, calls_retrieval, calls_generation,
-                error_details, evidence_log_path)  
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                error_details, evidence_log_path,
+                dataset_claim_id, quarter, llm_model, embedding_model, replicate)  
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 self.id,
                 self.claim_id,
@@ -247,6 +283,11 @@ class Experiment:
                 self.calls.get("generation", 0),
                 self.error_details,
                 self.evidence_log_path,
+                self.dataset_claim_id,
+                self.quarter,
+                self.llm_model,
+                self.embedding_model,
+                self.replicate,
             ),
         )
         self.logger.info("Experiment ID %s saved.", self.id)

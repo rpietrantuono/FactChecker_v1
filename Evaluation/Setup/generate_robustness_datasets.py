@@ -44,7 +44,7 @@ def generate_missing_dataset(base_claims, active_dataset):
     """
     TRAP 1: MISSING EVIDENCE
     FEVER: Empties the evidence array.
-    AVeriTeC: Corrupts the internal_id so the retriever fails.
+    AVeriTeC: Sets 'evidence_ids' to [] so no knowledge store is loaded.
     """
     dataset = []
     nei_label = (
@@ -58,7 +58,8 @@ def generate_missing_dataset(base_claims, active_dataset):
         if active_dataset == "FEVER":
             new_row["evidence"] = []
         else:
-            new_row["internal_id"] = "TRAP_MISSING"
+            # Keep the claim identity; just give it no knowledge store.
+            new_row["evidence_ids"] = []
 
         dataset.append(new_row)
 

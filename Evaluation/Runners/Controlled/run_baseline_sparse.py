@@ -9,6 +9,7 @@ from langchain_core.messages import HumanMessage
 from log import Logger
 
 from Evaluation.Utils.dataset_manager import DatasetManager
+from Evaluation.Utils.evidence import collect_averitec_sentences
 from Utils.prompt_manager import get_dataset_response_format_instructions
 from Evaluation.Utils.averitec_retriever import AVeriTeCKnowledgeRetriever
 from Database.data_entities import Claim, Answer, Experiment
@@ -168,18 +169,7 @@ def run_sparse_baseline():
                         raise RuntimeError(
                             "averitec_retriever is None: cannot query AVERITEC database"
                         )
-                    else:
-                        sentences = averitec_retriever.get_evidence_for_claim(
-                            claim_id_internal
-                        )
-
-                        if "noisy_ids" in data and sentences is not None:
-                            for n_id in data["noisy_ids"]:
-                                noisy_sentences = (
-                                    averitec_retriever.get_evidence_for_claim(n_id)
-                                )
-                                if noisy_sentences:
-                                    sentences.extend(noisy_sentences)
+                    sentences = collect_averitec_sentences(averitec_retriever, data)
 
                     if sentences:
                         tokenized_corpus = [s.lower().split() for s in sentences]
@@ -277,6 +267,7 @@ def run_sparse_baseline():
                 # --- LOG TO EXPERIMENTS DATABASE ---
                 Experiment(
                     claim_id=claim_id,
+                    dataset_claim_id=data.get("internal_id"),
                     predicted_label=predicted_label,
                     ground_truth=ground_truth,
                     latencies={
@@ -319,6 +310,7 @@ def run_sparse_baseline():
                     if claim_id is not None:
                         Experiment(
                             claim_id=claim_id,
+                            dataset_claim_id=data.get("internal_id"),
                             predicted_label="Error",
                             ground_truth=ground_truth,
                             latencies={

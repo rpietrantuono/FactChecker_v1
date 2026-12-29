@@ -77,6 +77,13 @@ def initialize_database_schema(db: Database | None = None):
             calls_retrieval INTEGER,
             calls_generation INTEGER,
             
+            -- Run configuration and claim identity
+            dataset_claim_id TEXT,  -- id of the claim in the dataset (same across systems/replicates)
+            quarter TEXT,           -- label of the model configuration, e.g. "q1"
+            llm_model TEXT,
+            embedding_model TEXT,
+            replicate INTEGER,
+
             error_details TEXT,
             evidence_log_path TEXT,
             FOREIGN KEY (claim_id) REFERENCES claims(id)

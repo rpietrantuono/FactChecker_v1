@@ -7,6 +7,7 @@ from llamacpp_client import load_models, set_alias_map
 from log import Logger
 
 from Evaluation.Utils.dataset_manager import DatasetManager
+from Evaluation.Utils.evidence import collect_averitec_sentences
 from Utils.prompt_manager import get_dataset_response_format_instructions
 from Evaluation.Utils.averitec_retriever import AVeriTeCKnowledgeRetriever
 from Preprocessor.preprocessing_pipeline import Preprocessing_Pipeline
@@ -144,17 +145,7 @@ def run_controlled_experiment():
 
                 elif active_dataset == "AVERITEC" and averitec_retriever is not None:
                     claim_id_internal = data.get("internal_id")
-                    all_sentences = averitec_retriever.get_evidence_for_claim(
-                        claim_id_internal
-                    )
-
-                    if "noisy_ids" in data and all_sentences is not None:
-                        for n_id in data["noisy_ids"]:
-                            noisy_sentences = averitec_retriever.get_evidence_for_claim(
-                                n_id
-                            )
-                            if noisy_sentences:
-                                all_sentences.extend(noisy_sentences)
+                    all_sentences = collect_averitec_sentences(averitec_retriever, data)
 
                     if all_sentences:
                         from rank_bm25 import BM25Okapi
@@ -195,6 +186,7 @@ def run_controlled_experiment():
 
                     Experiment(
                         claim_id=claim_id,
+                        dataset_claim_id=data.get("internal_id"),
                         predicted_label=predicted_label,
                         ground_truth=ground_truth,
                         latencies={
@@ -281,6 +273,7 @@ def run_controlled_experiment():
 
                     Experiment(
                         claim_id=claim_id,
+                        dataset_claim_id=data.get("internal_id"),
                         predicted_label=predicted_label,
                         ground_truth=ground_truth,
                         latencies=latencies,
@@ -374,6 +367,7 @@ def run_controlled_experiment():
                 # 5. Log Experiment Metrics
                 Experiment(
                     claim_id=claim_id,
+                    dataset_claim_id=data.get("internal_id"),
                     predicted_label=predicted_label,
                     ground_truth=ground_truth,
                     latencies=latencies,
@@ -412,6 +406,7 @@ def run_controlled_experiment():
                 try:
                     Experiment(
                         claim_id=claim.id if claim is not None else None,
+                        dataset_claim_id=data.get("internal_id"),
                         predicted_label="Error",
                         ground_truth=ground_truth,
                         latencies=latencies,

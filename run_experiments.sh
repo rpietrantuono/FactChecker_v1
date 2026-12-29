@@ -13,6 +13,11 @@ fi
 FEVER_ROB_DIR=${FEVER_ROBUSTNESS_DIR:-"Datasets/FEVER/Robustness"}
 AVERITEC_ROB_DIR=${AVERITEC_ROBUSTNESS_DIR:-"Datasets/AVERITEC/Robustness"}
 
+# Run configuration stored with every result (see Database/data_entities.py).
+# Set these before launching, one value per run of this script.
+export EXPERIMENT_QUARTER=${EXPERIMENT_QUARTER:-"q1"}       # label of the LLM + embedding pair
+export EXPERIMENT_REPLICATE=${EXPERIMENT_REPLICATE:-1}     # 1, 2, ...
+
 # 1. Define the parameters for the grid search
 EXPERIMENT_TYPES=("standard" "noisy" "missing" "conflicting")
 

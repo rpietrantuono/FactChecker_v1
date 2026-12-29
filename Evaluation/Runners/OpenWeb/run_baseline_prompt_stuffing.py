@@ -216,6 +216,7 @@ def run_prompt_stuffing_baseline_openweb():
                 # --- 4. Log to DB ---
                 Experiment(
                     claim_id=claim_id,
+                    dataset_claim_id=data.get("internal_id"),
                     predicted_label=predicted_label,
                     ground_truth=ground_truth,
                     latencies={
@@ -270,6 +271,7 @@ def run_prompt_stuffing_baseline_openweb():
                     if claim_id is not None:
                         Experiment(
                             claim_id=claim_id,
+                            dataset_claim_id=data.get("internal_id"),
                             predicted_label="Error",
                             ground_truth=ground_truth,
                             latencies={
